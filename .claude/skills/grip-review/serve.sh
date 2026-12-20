@@ -79,6 +79,18 @@ urlpath() {
   python3 -c 'import sys, urllib.parse; sys.stdout.write(urllib.parse.quote(sys.argv[1], safe="/"))' "$1"
 }
 
+# Base URL for a grip. With GRIP_GATE_DOMAIN set, grips are published through an
+# SSO gate that reaches each one at https://grip-<port>.$GRIP_GATE_DOMAIN, so the
+# URL names the gate instead of the grip's own plain-HTTP host:port. The domain
+# is private deployment config and lives in the environment, never in this repo.
+url_base() {
+  if [ -n "${GRIP_GATE_DOMAIN:-}" ]; then
+    echo "https://grip-$2.${GRIP_GATE_DOMAIN}"
+  else
+    echo "http://$1:$2"
+  fi
+}
+
 # Walk the existing session grips: keep the live ones, drop the dead (pruning
 # the PID file), and if any live grip roots at exactly the root this file
 # would get, reuse it. Ancestor roots are NOT reused: the served root must be
@@ -109,7 +121,7 @@ printf '%s' "$KEEP" > "$PID_FILE"
 
 if [ -n "$REUSE_HOST" ]; then
   REL=${FABS#"$REUSE_ROOT"/}
-  echo "http://${REUSE_HOST}:${REUSE_PORT}/$(urlpath "$REL")"
+  echo "$(url_base "$REUSE_HOST" "$REUSE_PORT")/$(urlpath "$REL")"
   exit 0
 fi
 
@@ -136,7 +148,7 @@ for ATTEMPT in 0 1 2 3 4 5 6 7 8 9; do
     if [ -n "$HOST" ]; then
       printf '%s %s %s %s %s\n' "$GRIP_PID" "$(pid_starttime "$GRIP_PID")" "$HOST" "$TRY_PORT" "$ROOT" >> "$PID_FILE"
       REL=${FABS#"$ROOT"/}
-      URL="http://${HOST}:${TRY_PORT}/$(urlpath "$REL")"
+      URL="$(url_base "$HOST" "$TRY_PORT")/$(urlpath "$REL")"
       break
     fi
     # Process alive but no parseable host — kill and treat as failure.

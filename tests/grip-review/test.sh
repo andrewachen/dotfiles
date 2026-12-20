@@ -14,6 +14,9 @@ export PATH="$FAKE_BIN:$PATH"
 export XDG_CACHE_HOME="$(mktemp -d)"
 export CLAUDE_CODE_SESSION_ID="test-session-deterministic"
 export GRIP_BIN="$FAKE_BIN/grip"  # serve.sh will honor this for testability
+# serve.sh prints https://grip-<port>.$GRIP_GATE_DOMAIN/... when this is set.
+# The suite uses a reserved example domain; the real one lives in private config.
+export GRIP_GATE_DOMAIN="gate.example.test"
 
 cleanup() {
   rm -rf "$FAKE_BIN" "$XDG_CACHE_HOME"
@@ -70,8 +73,20 @@ MD=$(mktemp --suffix=.md)
 echo "# hello" > "$MD"
 
 URL=$("$SERVE" "$MD")
-assert_contains "URL printed to stdout" "$URL" "http://"
-assert_contains "URL contains a port" "$URL" ":"
+assert_contains "URL printed to stdout" "$URL" "https://grip-"
+# The gate reaches a grip by hostname grip-<port>.gate.example.test, so the
+# URL carries the port in the hostname and the port is one serve.sh can pick.
+if echo "$URL" | grep -Eq '^https://grip-[0-9]{4}\.gate\.example\.test/'; then
+  PASS=$((PASS+1)); echo "  PASS: URL host is grip-<port>.gate.example.test"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: URL host is not grip-<port>.gate.example.test: $URL"
+fi
+URL_PORT=$(echo "$URL" | sed -E 's#^https://grip-([0-9]+)\..*#\1#')
+if [ "$URL_PORT" -ge 6700 ] && [ "$URL_PORT" -le 7708 ]; then
+  PASS=$((PASS+1)); echo "  PASS: URL port within the gate's 6700-7708 band"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: URL port $URL_PORT outside the gate's 6700-7708 band"
+fi
 
 PID_FILE="$XDG_CACHE_HOME/claude-grip/$CLAUDE_CODE_SESSION_ID.pid"
 if [ -f "$PID_FILE" ]; then
@@ -217,8 +232,8 @@ SP_LINES=$(grep -c . "$PID_FILE")
 assert_eq "superpowers spec+plan -> single grip line" "$SP_LINES" "1"
 
 # Both URLs must share host:port (same daemon).
-SPEC_HP=$(echo "$URL_SPEC" | sed -E 's#http://([^/]+)/.*#\1#')
-PLAN_HP=$(echo "$URL_PLAN" | sed -E 's#http://([^/]+)/.*#\1#')
+SPEC_HP=$(echo "$URL_SPEC" | sed -E 's#https://([^/]+)/.*#\1#')
+PLAN_HP=$(echo "$URL_PLAN" | sed -E 's#https://([^/]+)/.*#\1#')
 assert_eq "spec and plan share host:port" "$SPEC_HP" "$PLAN_HP"
 
 if kill -0 "$SPEC_PID" 2>/dev/null; then
@@ -294,10 +309,10 @@ export FAKE_GRIP_FAIL_PORT="$PRIMARY"
 URL_C=$(CLAUDE_CODE_SESSION_ID=collision-session "$SERVE" "$MD4")
 unset FAKE_GRIP_FAIL_PORT
 
-assert_contains "retry produced a URL" "$URL_C" "http://"
+assert_contains "retry produced a URL" "$URL_C" "https://grip-"
 # Retry should land on PRIMARY+1
 EXPECTED_PORT=$((PRIMARY + 1))
-assert_contains "retry used next port" "$URL_C" ":$EXPECTED_PORT/"
+assert_contains "retry used next port" "$URL_C" "https://grip-$EXPECTED_PORT.gate.example.test/"
 
 # Regression check: serve.sh must emit exactly ONE URL line on stdout
 # (caught a bug where the retry loop and the old single-shot extraction
@@ -377,6 +392,14 @@ fi
 
 kill "$HOOK_VICTIM" 2>/dev/null
 rm -f "$HOOK_VICT_FILE"
+
+# --- Test: without GRIP_GATE_DOMAIN the URL is the grip's own host:port ---
+MD6=$(mktemp --suffix=.md); echo "# e" > "$MD6"
+URL_PLAIN=$(CLAUDE_CODE_SESSION_ID=plain-url GRIP_GATE_DOMAIN= "$SERVE" "$MD6")
+assert_contains "no gate domain -> grip's own http URL" "$URL_PLAIN" "http://<lan-ip>:"
+PLAIN_PID_FILE="$XDG_CACHE_HOME/claude-grip/plain-url.pid"
+[ -f "$PLAIN_PID_FILE" ] && kill "$(awk '{print $1}' "$PLAIN_PID_FILE")" 2>/dev/null
+rm -f "$PLAIN_PID_FILE" "$MD6"
 
 # --- Test: escape-currency-dollars.py escapes currency, preserves code and math ---
 # go-grip's MathJax extension pairs any two $ in one block as inline math, so

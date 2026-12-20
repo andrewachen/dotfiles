@@ -57,6 +57,10 @@ On failure the script exits non-zero and prints a diagnostic to stderr. If that 
 
 **Run the helper for EVERY file you want reviewed.** Never reuse a URL the helper printed for a different file, and never hand-build a URL from a host/port you saw earlier — even if you believe a grip is "already serving that directory." The script decides whether to reuse a live grip or launch a new one; that decision is its job, not yours. Re-run it and use exactly the URL it prints.
 
+## Publishing through an SSO gate
+
+By default the URL is the grip's own plain-HTTP `host:port`. If `GRIP_GATE_DOMAIN` is set in the environment, `serve.sh` instead prints `https://grip-<port>.$GRIP_GATE_DOMAIN/...`, for a reverse proxy that authenticates the viewer and forwards `grip-<port>` to `127.0.0.1:<port>`. The proxy's port band must cover what `pick_port` produces (6700-7699 plus up to 9 retry steps). Keep the domain in private config, not in this repo.
+
 ## Lifecycle
 
 go-grip roots an HTTP file server at the directory of the path it's given and serves that whole subtree (every `.md` rendered, live from disk). This skill exploits that to keep multiple docs live at once.
