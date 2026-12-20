@@ -4,13 +4,24 @@
 
 set -u
 
-# SessionEnd JSON arrives on stdin; we don't need any of its fields because
-# CLAUDE_CODE_SESSION_ID is also in the environment. Drain stdin so the
-# upstream caller doesn't block on a closed pipe.
-cat >/dev/null 2>&1 || true
+# SessionEnd JSON arrives on stdin with the session id. Hook processes do NOT
+# get CLAUDE_CODE_SESSION_ID in their environment (the CLI injects that var only
+# into Bash tool / MCP subprocesses), so stdin is the real source; the env var
+# remains a fallback for manual invocation. With neither source the cleanup
+# would silently no-op — the exact failure shape this hook once shipped with —
+# so say so on stderr and exit 2 (SessionEnd surfaces stderr; it cannot block
+# exit).
+# Skip jq on a TTY: an interactive manual run has no piped JSON, and jq would
+# block until Ctrl-D instead of reaching the env fallback below.
+SESSION_ID=$([ -t 0 ] || jq -r '.session_id // empty' 2>/dev/null)
+SESSION_ID="${SESSION_ID:-${CLAUDE_CODE_SESSION_ID:-}}"
+if [ -z "$SESSION_ID" ]; then
+  echo "cleanup-grip: no session_id in stdin JSON and no CLAUDE_CODE_SESSION_ID in env; skipping grip reap" >&2
+  exit 2
+fi
 
 STATE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/claude-grip"
-PID_FILE="$STATE_DIR/${CLAUDE_CODE_SESSION_ID:-no-session}.pid"
+PID_FILE="$STATE_DIR/$SESSION_ID.pid"
 
 if [ -f "$PID_FILE" ]; then
   # PID file format: one line per live grip, "PID STARTTIME HOST PORT ROOT".
@@ -29,6 +40,6 @@ if [ -f "$PID_FILE" ]; then
 fi
 
 # Also clear the log file to keep ~/.cache tidy.
-rm -f "$STATE_DIR/${CLAUDE_CODE_SESSION_ID:-no-session}.log"
+rm -f "$STATE_DIR/$SESSION_ID.log"
 
 exit 0

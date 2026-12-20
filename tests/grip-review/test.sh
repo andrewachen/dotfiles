@@ -332,8 +332,10 @@ CLAUDE_CODE_SESSION_ID=cleanup-test "$SERVE" "$MD5" >/dev/null
 CLEAN_PID_FILE="$XDG_CACHE_HOME/claude-grip/cleanup-test.pid"
 CLEAN_PID=$(awk '{print $1}' "$CLEAN_PID_FILE")
 
-# Hook reads JSON from stdin (Claude Code passes session info); pass minimal valid JSON.
-echo '{"session_id":"cleanup-test"}' | CLAUDE_CODE_SESSION_ID=cleanup-test "$HOOK"
+# The real hook process gets the session id ONLY via stdin JSON — hook env
+# carries no CLAUDE_CODE_SESSION_ID (checked in the CLI's /proc environ).
+# Invoke it the way Claude Code does: no session-id env var.
+echo '{"session_id":"cleanup-test"}' | env -u CLAUDE_CODE_SESSION_ID "$HOOK"
 
 sleep 0.2
 if kill -0 "$CLEAN_PID" 2>/dev/null; then
@@ -345,6 +347,14 @@ if [ -f "$CLEAN_PID_FILE" ]; then
   FAIL=$((FAIL+1)); echo "  FAIL: hook did not remove PID file"
 else
   PASS=$((PASS+1)); echo "  PASS: hook removed PID file"
+fi
+# The hook must resolve BOTH cleanup targets (pid file and log) from the same
+# session id — a second source for either re-introduces the env-var bug.
+CLEAN_LOG_FILE="$XDG_CACHE_HOME/claude-grip/cleanup-test.log"
+if [ -f "$CLEAN_LOG_FILE" ]; then
+  FAIL=$((FAIL+1)); echo "  FAIL: hook did not remove log file"
+else
+  PASS=$((PASS+1)); echo "  PASS: hook removed log file"
 fi
 
 rm -f "$MD5"
@@ -360,7 +370,7 @@ MG_PID_FILE="$XDG_CACHE_HOME/claude-grip/multi-clean.pid"
 MG_PID1=$(awk 'NR==1{print $1}' "$MG_PID_FILE")
 MG_PID2=$(awk 'NR==2{print $1}' "$MG_PID_FILE")
 
-echo '{"session_id":"multi-clean"}' | CLAUDE_CODE_SESSION_ID=multi-clean "$HOOK"
+echo '{"session_id":"multi-clean"}' | env -u CLAUDE_CODE_SESSION_ID "$HOOK"
 sleep 0.2
 
 if kill -0 "$MG_PID1" 2>/dev/null || kill -0 "$MG_PID2" 2>/dev/null; then
@@ -376,18 +386,61 @@ fi
 kill "$MG_PID1" "$MG_PID2" 2>/dev/null
 rm -rf "$MG_A" "$MG_B"
 
+# --- Test: hook reaps via the env fallback when stdin has no JSON ---
+# Manual invocation path: empty stdin, session id from the environment only.
+MD7=$(mktemp --suffix=.md); echo "# f" > "$MD7"
+CLAUDE_CODE_SESSION_ID=env-fallback "$SERVE" "$MD7" >/dev/null
+FB_PID_FILE="$XDG_CACHE_HOME/claude-grip/env-fallback.pid"
+FB_PID=$(awk '{print $1}' "$FB_PID_FILE")
+
+CLAUDE_CODE_SESSION_ID=env-fallback "$HOOK" </dev/null >/dev/null 2>&1
+FB_HOOK_RC=$?
+sleep 0.2
+if [ "$FB_HOOK_RC" -eq 0 ] && ! kill -0 "$FB_PID" 2>/dev/null && [ ! -f "$FB_PID_FILE" ]; then
+  PASS=$((PASS+1)); echo "  PASS: env fallback reaped grip and removed PID file"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: env fallback path (rc=$FB_HOOK_RC pid=$FB_PID)"
+fi
+kill "$FB_PID" 2>/dev/null
+rm -f "$FB_PID_FILE" "$MD7"
+
+# --- Test: hook warns and exits 2 when neither stdin nor env carries a session id ---
+# Silent no-op was the original leak's failure shape; the hook must say so.
+MD8=$(mktemp --suffix=.md); echo "# g" > "$MD8"
+CLAUDE_CODE_SESSION_ID=no-id-session "$SERVE" "$MD8" >/dev/null
+NI_PID_FILE="$XDG_CACHE_HOME/claude-grip/no-id-session.pid"
+NI_PID=$(awk '{print $1}' "$NI_PID_FILE")
+
+NI_ERR=$(echo '{not json' | env -u CLAUDE_CODE_SESSION_ID "$HOOK" 2>&1 >/dev/null)
+NI_RC=$?
+sleep 0.2
+if [ "$NI_RC" -eq 2 ] && [ -n "$NI_ERR" ] && kill -0 "$NI_PID" 2>/dev/null; then
+  PASS=$((PASS+1)); echo "  PASS: missing session id warns on stderr, exits 2"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: missing session id path (rc=$NI_RC err='$NI_ERR')"
+fi
+kill "$NI_PID" 2>/dev/null
+rm -f "$NI_PID_FILE" "$XDG_CACHE_HOME/claude-grip/no-id-session.log" "$MD8"
+
 # --- Test: hook with mismatched starttime does NOT kill unrelated process ---
 sleep 60 &
 HOOK_VICTIM=$!
 HOOK_VICT_FILE="$XDG_CACHE_HOME/claude-grip/hook-victim.pid"
 echo "$HOOK_VICTIM 1" > "$HOOK_VICT_FILE"
 
-echo '{"session_id":"hook-victim"}' | CLAUDE_CODE_SESSION_ID=hook-victim "$HOOK"
+echo '{"session_id":"hook-victim"}' | env -u CLAUDE_CODE_SESSION_ID "$HOOK"
 
 if kill -0 "$HOOK_VICTIM" 2>/dev/null; then
   PASS=$((PASS+1)); echo "  PASS: hook skipped kill on stale starttime"
 else
   FAIL=$((FAIL+1)); echo "  FAIL: hook killed victim on stale starttime"
+fi
+# The pid file must actually have been located via stdin JSON and consumed —
+# otherwise a stdin-parse failure would pass this test as a silent no-op.
+if [ ! -f "$HOOK_VICT_FILE" ]; then
+  PASS=$((PASS+1)); echo "  PASS: hook consumed stale-starttime PID file"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: hook did not read/consume stale-starttime PID file"
 fi
 
 kill "$HOOK_VICTIM" 2>/dev/null
