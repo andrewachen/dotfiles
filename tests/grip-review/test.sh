@@ -13,15 +13,29 @@ export PATH="$FAKE_BIN:$PATH"
 # Isolate state to a temp dir so tests don't fight ~/.cache.
 export XDG_CACHE_HOME="$(mktemp -d)"
 export CLAUDE_CODE_SESSION_ID="test-session-deterministic"
+# Pin the owner to "none" for every serve call below: the suite may run inside
+# a Claude Code session, whose real claude/versions ancestor would otherwise
+# make the owner walk (and thus every pid file) environment-dependent. Tests
+# that exercise the walk unset it explicitly.
+export GRIP_OWNER_PID=""
 export GRIP_BIN="$FAKE_BIN/grip"  # serve.sh will honor this for testability
 # serve.sh prints https://grip-<port>.$GRIP_GATE_DOMAIN/... when this is set.
 # The suite uses a reserved example domain; the real one lives in private config.
 export GRIP_GATE_DOMAIN="gate.example.test"
 
+# PIDs spawned by individual tests that outlive them (owner sleepers, walk
+# ancestors); the EXIT trap reaps them as a backstop to each test's own tail.
+KILL_LIST=""
+
 cleanup() {
   rm -rf "$FAKE_BIN" "$XDG_CACHE_HOME"
   # Reap any lingering fake-grips spawned by the suite.
   pkill -f "$FAKE_BIN/grip" 2>/dev/null || true
+  # Reap the spaced-comm sleep copy used by the /proc helper tests.
+  pkill -f "$FAKE_BIN/tmux: server" 2>/dev/null || true
+  for p in $KILL_LIST; do
+    kill "$p" 2>/dev/null || true
+  done
 }
 trap cleanup EXIT
 
@@ -45,6 +59,84 @@ assert_contains() {
     echo "  FAIL: $1 — expected to contain '$3', got '$2'"
   fi
 }
+
+# --- Test: /proc helpers read spaced comms and treat zombies as dead ---
+# serve.sh is a script, not a sourceable library, so the test extracts the
+# /proc helper definitions (function head through its column-0 closing brace)
+# and evaluates them in a fresh shell.
+PROC_HELPERS="$FAKE_BIN/proc-helpers.sh"
+awk '/^pid_starttime\(\)/,/^}$/' "$SERVE" > "$PROC_HELPERS"
+awk '/^pid_ppid\(\)/,/^}$/' "$SERVE" >> "$PROC_HELPERS"
+
+cat > "$FAKE_BIN/proc-scenario.sh" <<'EOF'
+# Exercises the /proc helpers against live /proc ground truth and prints
+# KEY=VALUE lines for the harness to assert on.
+source "$1"
+BIN_DIR="$2"
+
+# comm comes from the executable's FILENAME, not argv[0]: exec -a only rewrites
+# cmdline. A copy of sleep named "tmux: server" reproduces tmux's spaced comm.
+cp /bin/sleep "$BIN_DIR/tmux: server"
+"$BIN_DIR/tmux: server" 300 &
+SP=$!
+sleep 0.3
+printf 'SPACED_ST=%s\n' "$(pid_starttime "$SP")"
+printf 'SPACED_PPID=%s\n' "$(pid_ppid "$SP")"
+# Ground truth with an independent paren regex: dropping "(comm)" but keeping
+# the leading PID shifts state to token 2, ppid to token 3, starttime to
+# token 21 (the hardened helpers strip through the closing paren, which also
+# removes the PID and shifts everything one token earlier).
+printf 'EXPECT_ST=%s\n' "$(awk '{sub(/\([^)]*\) /, ""); print $21}' "/proc/$SP/stat")"
+printf 'EXPECT_PPID=%s\n' "$(awk '{sub(/\([^)]*\) /, ""); print $3}' "/proc/$SP/stat")"
+kill "$SP" 2>/dev/null
+
+# A fully dead (reaped) PID must read empty.
+sleep 0.1 &
+DEAD=$!
+wait "$DEAD"
+printf 'DEAD_ST=%s\n' "$(pid_starttime "$DEAD")"
+
+# A zombie: the forked child exits immediately and the parent neither reaps
+# nor exits for a while, so the zombie is stable while we read it.
+python3 -c 'import os, sys, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+open(sys.argv[1], "w").write(str(pid) + "\n")
+time.sleep(5)' "$BIN_DIR/zombie.pid" &
+PYWRAP=$!
+sleep 0.5
+ZPID=$(cat "$BIN_DIR/zombie.pid")
+printf 'ZOMBIE_ST=%s\n' "$(pid_starttime "$ZPID")"
+kill "$PYWRAP" 2>/dev/null
+wait "$PYWRAP" 2>/dev/null
+EOF
+
+SCEN_OUT=$(bash "$FAKE_BIN/proc-scenario.sh" "$PROC_HELPERS" "$FAKE_BIN")
+scen_val() { printf '%s\n' "$SCEN_OUT" | sed -n "s/^$1=//p"; }
+
+await_file() {
+  # Poll up to ~5s for a file to appear AND carry content: a backgrounded
+  # serve writes its pid line and URL asynchronously, and an empty file is
+  # not a usable record.
+  local i=0
+  while [ ! -s "$1" ] && [ "$i" -lt 50 ]; do
+    sleep 0.1
+    i=$((i + 1))
+  done
+  [ -s "$1" ]
+}
+
+SPACED_ST=$(scen_val SPACED_ST)
+if [ -n "$SPACED_ST" ] && [ "$SPACED_ST" -gt 0 ] 2>/dev/null; then
+  PASS=$((PASS+1)); echo "  PASS: spaced-comm starttime is a positive integer"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: spaced-comm starttime not a positive integer ('$SPACED_ST')"
+fi
+assert_eq "spaced-comm starttime equals paren-stripped field 22" "$SPACED_ST" "$(scen_val EXPECT_ST)"
+assert_eq "pid_ppid returns the real ppid despite spaced comm" "$(scen_val SPACED_PPID)" "$(scen_val EXPECT_PPID)"
+assert_eq "zombie PID yields empty starttime" "$(scen_val ZOMBIE_ST)" ""
+assert_eq "dead PID yields empty starttime" "$(scen_val DEAD_ST)" ""
 
 # --- Test: --dry-run-port mode emits deterministic port for a given session id ---
 PORT_A=$(CLAUDE_CODE_SESSION_ID=fixed-id-A "$SERVE" --dry-run-port)
@@ -98,9 +190,10 @@ if [ -f "$PID_FILE" ]; then
   else
     FAIL=$((FAIL+1)); echo "  FAIL: grip process not alive (pid $GRIP_PID)"
   fi
-  # PID file must have five whitespace-separated fields.
-  FIELDS=$(awk '{print NF}' "$PID_FILE")
-  assert_eq "PID file has 5 fields (pid+starttime+host+port+dir)" "$FIELDS" "5"
+  # PID file is tab-separated: PID, STARTTIME, HOST, PORT, ROOT — the owner
+  # pair follows as fields 6-7 only when the owning process is known.
+  FIELDS=$(awk -F'\t' '{print NF}' "$PID_FILE")
+  assert_eq "PID file has 5 tab-fields (pid+starttime+host+port+dir)" "$FIELDS" "5"
 else
   FAIL=$((FAIL+1)); echo "  FAIL: PID file not at $PID_FILE"
 fi
@@ -453,6 +546,116 @@ assert_contains "no gate domain -> grip's own http URL" "$URL_PLAIN" "http://<la
 PLAIN_PID_FILE="$XDG_CACHE_HOME/claude-grip/plain-url.pid"
 [ -f "$PLAIN_PID_FILE" ] && kill "$(awk '{print $1}' "$PLAIN_PID_FILE")" 2>/dev/null
 rm -f "$PLAIN_PID_FILE" "$MD6"
+
+# --- Test: GRIP_OWNER_PID override records the owner as fields 6-7 ---
+sleep 300 &
+OWNER=$!
+KILL_LIST="$KILL_LIST $OWNER"
+OWNER_START=$(awk '{sub(/\([^)]*\) /, ""); print $21}' "/proc/$OWNER/stat")
+
+MD_O=$(mktemp --suffix=.md); echo "# o" > "$MD_O"
+URL_O=$(GRIP_OWNER_PID="$OWNER" GRIP_OWNER_START="$OWNER_START" CLAUDE_CODE_SESSION_ID=owner-override "$SERVE" "$MD_O")
+assert_contains "owner override serve printed a URL" "$URL_O" "https://grip-"
+
+O_PID_FILE="$XDG_CACHE_HOME/claude-grip/owner-override.pid"
+assert_eq "owner override pid file has one line" "$(grep -c . "$O_PID_FILE")" "1"
+assert_eq "owner override record has 7 tab-fields" "$(awk -F'\t' '{print NF}' "$O_PID_FILE")" "7"
+assert_eq "owner PID recorded in field 6" "$(awk -F'\t' '{print $6}' "$O_PID_FILE")" "$OWNER"
+assert_eq "owner starttime recorded in field 7" "$(awk -F'\t' '{print $7}' "$O_PID_FILE")" "$OWNER_START"
+
+O_GRIP=$(awk '{print $1}' "$O_PID_FILE")
+kill "$O_GRIP" "$OWNER" 2>/dev/null
+rm -f "$O_PID_FILE" "$XDG_CACHE_HOME/claude-grip/owner-override.log" "$MD_O"
+
+# --- Test: set-but-empty GRIP_OWNER_PID records no owner (regression guard) ---
+MD_E=$(mktemp --suffix=.md); echo "# e" > "$MD_E"
+URL_E=$(GRIP_OWNER_PID= CLAUDE_CODE_SESSION_ID=owner-empty "$SERVE" "$MD_E")
+assert_contains "empty-owner serve printed a URL" "$URL_E" "https://grip-"
+
+E_PID_FILE="$XDG_CACHE_HOME/claude-grip/owner-empty.pid"
+assert_eq "empty-owner record has 5 tab-fields" "$(awk -F'\t' '{print NF}' "$E_PID_FILE")" "5"
+
+E_GRIP=$(awk '{print $1}' "$E_PID_FILE")
+kill "$E_GRIP" 2>/dev/null
+rm -f "$E_PID_FILE" "$XDG_CACHE_HOME/claude-grip/owner-empty.log" "$MD_E"
+
+# --- Test: the owner walk records the nearest claude/versions ancestor ---
+# The walk starts at serve.sh's parent and climbs by ppid. exec -a rewrites
+# argv[0] (cmdline) of a bash running this helper script, placing a fake
+# "claude/versions" process CLOSER to serve.sh than any real CLI ancestor, so
+# the walk's find is deterministic wherever the suite runs. The helper records
+# its own PID ($$ — it runs in the faked process), redirects the URL to a file
+# so the background job is not held open, and stays alive until killed so the
+# harness can inspect /proc without a race.
+WALK_SERVE="$FAKE_BIN/walk-calls-serve.sh"
+cat > "$WALK_SERVE" <<'EOF'
+echo "$$" > "$3"
+"$1" "$2" > "$4"
+sleep 5
+EOF
+
+MD_W=$(mktemp --suffix=.md); echo "# w" > "$MD_W"
+W_URL_FILE="$FAKE_BIN/walk-url.txt"
+env -u GRIP_OWNER_PID -u GRIP_OWNER_START CLAUDE_CODE_SESSION_ID=owner-walk \
+  bash -c 'exec -a /tmp/fake/claude/versions/owner-test bash "$1" "$2" "$3" "$4" "$5"' \
+  _ "$WALK_SERVE" "$SERVE" "$MD_W" "$FAKE_BIN/walk-ancestor.pid" "$W_URL_FILE" &
+KILL_LIST="$KILL_LIST $!"
+await_file "$FAKE_BIN/walk-ancestor.pid"
+W_ANCESTOR=$(cat "$FAKE_BIN/walk-ancestor.pid")
+await_file "$XDG_CACHE_HOME/claude-grip/owner-walk.pid"
+
+assert_contains "walk serve printed a URL" "$(cat "$W_URL_FILE")" "https://grip-"
+W_PID_FILE="$XDG_CACHE_HOME/claude-grip/owner-walk.pid"
+assert_eq "walk record has 7 tab-fields" "$(awk -F'\t' '{print NF}' "$W_PID_FILE")" "7"
+assert_eq "walk owner is the argv0-faked ancestor" "$(awk -F'\t' '{print $6}' "$W_PID_FILE")" "$W_ANCESTOR"
+assert_eq "walk owner starttime matches /proc" \
+  "$(awk -F'\t' '{print $7}' "$W_PID_FILE")" \
+  "$(awk '{sub(/\([^)]*\) /, ""); print $21}' "/proc/$W_ANCESTOR/stat")"
+assert_contains "walk matched the faked claude argv0" \
+  "$(tr '\0' ' ' < "/proc/$W_ANCESTOR/cmdline")" "claude/versions/owner-test"
+
+W_GRIP=$(awk '{print $1}' "$W_PID_FILE")
+kill "$W_GRIP" "$W_ANCESTOR" 2>/dev/null
+wait "$W_ANCESTOR" 2>/dev/null
+rm -f "$W_PID_FILE" "$XDG_CACHE_HOME/claude-grip/owner-walk.log" "$MD_W" \
+  "$FAKE_BIN/walk-ancestor.pid" "$W_URL_FILE"
+
+# Companion negative: a plain argv[0] ancestor must never be recorded as the
+# owner. With the walk active the nearest match may still be a REAL claude/
+# versions CLI (the suite itself often runs inside one), so the deterministic
+# invariant is conditional: either no owner was recorded, or the recorded
+# owner is a genuine claude/versions process — never the plain-argv0 one.
+MD_N=$(mktemp --suffix=.md); echo "# n" > "$MD_N"
+N_URL_FILE="$FAKE_BIN/walk-plain-url.txt"
+env -u GRIP_OWNER_PID -u GRIP_OWNER_START CLAUDE_CODE_SESSION_ID=owner-walk-plain \
+  bash -c 'exec -a /tmp/plain-not-claude bash "$1" "$2" "$3" "$4" "$5"' \
+  _ "$WALK_SERVE" "$SERVE" "$MD_N" "$FAKE_BIN/walk-plain.pid" "$N_URL_FILE" &
+KILL_LIST="$KILL_LIST $!"
+await_file "$FAKE_BIN/walk-plain.pid"
+N_ANCESTOR=$(cat "$FAKE_BIN/walk-plain.pid")
+await_file "$XDG_CACHE_HOME/claude-grip/owner-walk-plain.pid"
+
+N_PID_FILE="$XDG_CACHE_HOME/claude-grip/owner-walk-plain.pid"
+N_FIELDS=$(awk -F'\t' '{print NF}' "$N_PID_FILE")
+N_OPID=$(awk -F'\t' '{print $6}' "$N_PID_FILE")
+if [ "$N_FIELDS" = "5" ]; then
+  PASS=$((PASS+1)); echo "  PASS: plain argv0 walk found no owner (5 tab-fields)"
+elif [ "$N_FIELDS" = "7" ]; then
+  if [ "$N_OPID" != "$N_ANCESTOR" ] \
+     && tr '\0' ' ' < "/proc/$N_OPID/cmdline" | grep -qF "claude/versions/"; then
+    PASS=$((PASS+1)); echo "  PASS: plain argv0 skipped; real claude/versions ancestor recorded"
+  else
+    FAIL=$((FAIL+1)); echo "  FAIL: plain argv0 recorded as owner (pid $N_OPID)"
+  fi
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: plain argv0 record has $N_FIELDS tab-fields (want 5 or 7)"
+fi
+
+N_GRIP=$(awk '{print $1}' "$N_PID_FILE")
+kill "$N_GRIP" "$N_ANCESTOR" 2>/dev/null
+wait "$N_ANCESTOR" 2>/dev/null
+rm -f "$N_PID_FILE" "$XDG_CACHE_HOME/claude-grip/owner-walk-plain.log" "$MD_N" \
+  "$FAKE_BIN/walk-plain.pid" "$N_URL_FILE"
 
 # --- Test: escape-currency-dollars.py escapes currency, preserves code and math ---
 # go-grip's MathJax extension pairs any two $ in one block as inline math, so

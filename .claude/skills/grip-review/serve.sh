@@ -66,8 +66,40 @@ fi
 # Pairing PID with starttime defends against PID recycling: a recycled
 # PID will have a different starttime, so reuse-pruning and the SessionEnd
 # hook won't accidentally signal an unrelated process.
+#
+# The comm field (field 2) is written "(comm)" and may itself contain spaces
+# (the tmux server is the classic case), so naive whitespace field-counting
+# lands on the wrong token. Stripping everything through the closing paren
+# also removes the leading PID, which shifts state to $1, ppid to $2 and
+# starttime to $20. A zombie's stat still exists but the process is dead for
+# every purpose here, so zombies report empty like an exited/unreadable PID.
 pid_starttime() {
-  awk '{print $22}' "/proc/$1/stat" 2>/dev/null
+  awk '{sub(/^.*\) /, ""); if ($1 != "Z") print $20}' "/proc/$1/stat" 2>/dev/null
+}
+
+# Parent PID from the same paren-stripped stat layout (raw field 4 -> $2).
+pid_ppid() {
+  awk '{sub(/^.*\) /, ""); print $2}' "/proc/$1/stat" 2>/dev/null
+}
+
+# Walk up the process tree from START_PID (default: our parent) to the Claude
+# Code CLI, identified by argv[0] containing the versions install path. argv[0]
+# only — full cmdline would false-match arguments that merely mention the path.
+# stderr is silenced BEFORE the /proc open (redirection order matters: a process
+# exiting mid-walk must not print to the hook-clean stderr).
+find_claude_owner() {
+  local p="${1:-$(pid_ppid $$)}" argv0 st next
+  while [[ "$p" =~ ^[0-9]+$ ]] && [ "$p" -gt 1 ]; do
+    argv0=""
+    IFS= read -r -d '' argv0 2>/dev/null < "/proc/$p/cmdline" || argv0=""
+    case "$argv0" in *claude/versions/*)
+      st=$(pid_starttime "$p")
+      [ -n "$st" ] && printf '%s %s' "$p" "$st"   # ancestor may exit mid-walk
+      return ;;
+    esac
+    next=$(pid_ppid "$p"); [ "$next" = "$p" ] && break
+    p="$next"
+  done
 }
 
 # Percent-encode the path so chars like '#', '?', space, and multi-byte UTF-8
@@ -102,12 +134,27 @@ REUSE_PORT=""
 REUSE_ROOT=""
 USED_PORTS=" "
 if [ -f "$PID_FILE" ]; then
-  while read -r P_PID P_START P_HOST P_PORT P_ROOT; do
+  while IFS= read -r LINE; do
+    [ -z "$LINE" ] && continue
+    P_OPID=""
+    case "$LINE" in
+      *$'\t'*)
+        # Tab-separated record. The owner pair is written only as a complete
+        # pair, so an empty 6th field means the owner is unknown.
+        IFS=$'\t' read -r P_PID P_START P_HOST P_PORT P_ROOT P_OPID P_OSTART <<< "$LINE"
+        ;;
+      *)
+        # Legacy space-separated record: owner unknown by definition.
+        read -r P_PID P_START P_HOST P_PORT P_ROOT <<< "$LINE"
+        ;;
+    esac
     [ -z "$P_PID" ] && continue
     if [ "$(pid_starttime "$P_PID")" != "$P_START" ]; then
       continue  # dead or recycled — prune
     fi
-    KEEP="${KEEP}${P_PID} ${P_START} ${P_HOST} ${P_PORT} ${P_ROOT}
+    # Re-emit the line verbatim: a live record passes through in the exact
+    # format it was read in (legacy lines stay legacy).
+    KEEP="${KEEP}${LINE}
 "
     USED_PORTS="${USED_PORTS}${P_PORT} "
     if [ -z "$REUSE_HOST" ] && [ "$P_ROOT" = "$ROOT" ]; then
@@ -116,8 +163,14 @@ if [ -f "$PID_FILE" ]; then
   done < "$PID_FILE"
 fi
 
-# Rewrite the PID file with only the live grips.
-printf '%s' "$KEEP" > "$PID_FILE"
+# Rewrite the PID file with only the live grips. With nothing live, remove the
+# file rather than leaving an empty one: the spawn site below recreates it on
+# its append.
+if [ -n "$KEEP" ]; then
+  printf '%s' "$KEEP" > "$PID_FILE"
+elif [ -f "$PID_FILE" ]; then
+  rm -f "$PID_FILE"
+fi
 
 if [ -n "$REUSE_HOST" ]; then
   REL=${FABS#"$REUSE_ROOT"/}
@@ -126,6 +179,28 @@ if [ -n "$REUSE_HOST" ]; then
 fi
 
 PORT=$(pick_port)
+
+# Resolve the owner of the grip we are about to spawn. GRIP_OWNER_PID set
+# (even empty) bypasses the walk: empty records no owner (tests, non-Claude
+# callers), non-empty overrides the walk with an explicit owner — its
+# starttime comes from GRIP_OWNER_START when set, otherwise /proc. An
+# unreadable owner PID drops BOTH fields; a pair is never written incomplete.
+# Unset, the ancestor walk decides.
+OWNER_PID=""
+OWNER_START=""
+if [ "${GRIP_OWNER_PID+set}" = "set" ]; then
+  if [ -n "$GRIP_OWNER_PID" ]; then
+    OWNER_PID="$GRIP_OWNER_PID"
+    OWNER_START="${GRIP_OWNER_START:-$(pid_starttime "$GRIP_OWNER_PID")}"
+    [ -z "$OWNER_START" ] && OWNER_PID=""
+  fi
+else
+  OWNER_PAIR=$(find_claude_owner)
+  if [ -n "$OWNER_PAIR" ]; then
+    OWNER_PID=${OWNER_PAIR% *}
+    OWNER_START=${OWNER_PAIR#* }
+  fi
+fi
 
 URL=""
 for ATTEMPT in 0 1 2 3 4 5 6 7 8 9; do
@@ -146,7 +221,11 @@ for ATTEMPT in 0 1 2 3 4 5 6 7 8 9; do
     HOSTPORT=${HOSTPORT#http://}
     HOST=${HOSTPORT%:*}
     if [ -n "$HOST" ]; then
-      printf '%s %s %s %s %s\n' "$GRIP_PID" "$(pid_starttime "$GRIP_PID")" "$HOST" "$TRY_PORT" "$ROOT" >> "$PID_FILE"
+      if [ -n "$OWNER_PID" ]; then
+        printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$GRIP_PID" "$(pid_starttime "$GRIP_PID")" "$HOST" "$TRY_PORT" "$ROOT" "$OWNER_PID" "$OWNER_START" >> "$PID_FILE"
+      else
+        printf '%s\t%s\t%s\t%s\t%s\n' "$GRIP_PID" "$(pid_starttime "$GRIP_PID")" "$HOST" "$TRY_PORT" "$ROOT" >> "$PID_FILE"
+      fi
       REL=${FABS#"$ROOT"/}
       URL="$(url_base "$HOST" "$TRY_PORT")/$(urlpath "$REL")"
       break
