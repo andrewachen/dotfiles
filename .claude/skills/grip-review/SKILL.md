@@ -59,7 +59,7 @@ On failure the script exits non-zero and prints a diagnostic to stderr. If that 
 
 ## Publishing through an SSO gate
 
-By default the URL is the grip's own plain-HTTP `host:port`. If `GRIP_GATE_DOMAIN` is set in the environment, `serve.sh` instead prints `https://grip-<port>.$GRIP_GATE_DOMAIN/...`, for a reverse proxy that authenticates the viewer and forwards `grip-<port>` to `127.0.0.1:<port>`. The proxy's port band must cover what `pick_port` produces (6700-7699 plus up to 9 retry steps). Keep the domain in private config, not in this repo.
+By default the URL is the grip's own plain-HTTP `host:port`. If `GRIP_GATE_DOMAIN` is set in the environment, `serve.sh` instead prints `https://p<port>.$GRIP_GATE_DOMAIN/...`, for a reverse proxy that authenticates the viewer and forwards `p<port>` to `127.0.0.1:<port>`. The proxy's port band must cover what `pick_port` produces (6700-7699 plus up to 9 retry steps). Keep the domain in private config, not in this repo.
 
 ## Lifecycle
 

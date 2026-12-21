@@ -251,12 +251,12 @@ urlpath() {
 }
 
 # Base URL for a grip. With GRIP_GATE_DOMAIN set, grips are published through an
-# SSO gate that reaches each one at https://grip-<port>.$GRIP_GATE_DOMAIN, so the
+# SSO gate that reaches each one at https://p<port>.$GRIP_GATE_DOMAIN, so the
 # URL names the gate instead of the grip's own plain-HTTP host:port. The domain
 # is private deployment config and lives in the environment, never in this repo.
 url_base() {
   if [ -n "${GRIP_GATE_DOMAIN:-}" ]; then
-    echo "https://grip-$2.${GRIP_GATE_DOMAIN}"
+    echo "https://p$2.${GRIP_GATE_DOMAIN}"
   else
     echo "http://$1:$2"
   fi

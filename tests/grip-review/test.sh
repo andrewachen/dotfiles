@@ -19,7 +19,7 @@ export CLAUDE_CODE_SESSION_ID="test-session-deterministic"
 # that exercise the walk unset it explicitly.
 export GRIP_OWNER_PID=""
 export GRIP_BIN="$FAKE_BIN/grip"  # serve.sh will honor this for testability
-# serve.sh prints https://grip-<port>.$GRIP_GATE_DOMAIN/... when this is set.
+# serve.sh prints https://p<port>.$GRIP_GATE_DOMAIN/... when this is set.
 # The suite uses a reserved example domain; the real one lives in private config.
 export GRIP_GATE_DOMAIN="gate.example.test"
 
@@ -189,15 +189,15 @@ MD=$(mktemp --suffix=.md)
 echo "# hello" > "$MD"
 
 URL=$("$SERVE" "$MD")
-assert_contains "URL printed to stdout" "$URL" "https://grip-"
-# The gate reaches a grip by hostname grip-<port>.gate.example.test, so the
+assert_contains "URL printed to stdout" "$URL" "https://p"
+# The gate reaches a grip by hostname p<port>.gate.example.test, so the
 # URL carries the port in the hostname and the port is one serve.sh can pick.
-if echo "$URL" | grep -Eq '^https://grip-[0-9]{4}\.gate\.example\.test/'; then
-  PASS=$((PASS+1)); echo "  PASS: URL host is grip-<port>.gate.example.test"
+if echo "$URL" | grep -Eq '^https://p[0-9]{4}\.gate\.example\.test/'; then
+  PASS=$((PASS+1)); echo "  PASS: URL host is p<port>.gate.example.test"
 else
-  FAIL=$((FAIL+1)); echo "  FAIL: URL host is not grip-<port>.gate.example.test: $URL"
+  FAIL=$((FAIL+1)); echo "  FAIL: URL host is not p<port>.gate.example.test: $URL"
 fi
-URL_PORT=$(echo "$URL" | sed -E 's#^https://grip-([0-9]+)\..*#\1#')
+URL_PORT=$(echo "$URL" | sed -E 's#^https://p([0-9]+)\..*#\1#')
 if [ "$URL_PORT" -ge 6700 ] && [ "$URL_PORT" -le 7708 ]; then
   PASS=$((PASS+1)); echo "  PASS: URL port within the gate's 6700-7708 band"
 else
@@ -426,10 +426,10 @@ export FAKE_GRIP_FAIL_PORT="$PRIMARY"
 URL_C=$(CLAUDE_CODE_SESSION_ID=collision-session "$SERVE" "$MD4")
 unset FAKE_GRIP_FAIL_PORT
 
-assert_contains "retry produced a URL" "$URL_C" "https://grip-"
+assert_contains "retry produced a URL" "$URL_C" "https://p"
 # Retry should land on PRIMARY+1
 EXPECTED_PORT=$((PRIMARY + 1))
-assert_contains "retry used next port" "$URL_C" "https://grip-$EXPECTED_PORT.gate.example.test/"
+assert_contains "retry used next port" "$URL_C" "https://p$EXPECTED_PORT.gate.example.test/"
 
 # Regression check: serve.sh must emit exactly ONE URL line on stdout
 # (caught a bug where the retry loop and the old single-shot extraction
@@ -579,7 +579,7 @@ OWNER_START=$(awk '{sub(/\([^)]*\) /, ""); print $21}' "/proc/$OWNER/stat")
 
 MD_O=$(mktemp --suffix=.md); echo "# o" > "$MD_O"
 URL_O=$(GRIP_OWNER_PID="$OWNER" GRIP_OWNER_START="$OWNER_START" CLAUDE_CODE_SESSION_ID=owner-override "$SERVE" "$MD_O")
-assert_contains "owner override serve printed a URL" "$URL_O" "https://grip-"
+assert_contains "owner override serve printed a URL" "$URL_O" "https://p"
 
 O_PID_FILE="$XDG_CACHE_HOME/claude-grip/owner-override.pid"
 assert_eq "owner override pid file has one line" "$(grep -c . "$O_PID_FILE")" "1"
@@ -594,7 +594,7 @@ rm -f "$O_PID_FILE" "$XDG_CACHE_HOME/claude-grip/owner-override.log" "$MD_O"
 # --- Test: set-but-empty GRIP_OWNER_PID records no owner (regression guard) ---
 MD_E=$(mktemp --suffix=.md); echo "# e" > "$MD_E"
 URL_E=$(GRIP_OWNER_PID= CLAUDE_CODE_SESSION_ID=owner-empty "$SERVE" "$MD_E")
-assert_contains "empty-owner serve printed a URL" "$URL_E" "https://grip-"
+assert_contains "empty-owner serve printed a URL" "$URL_E" "https://p"
 
 E_PID_FILE="$XDG_CACHE_HOME/claude-grip/owner-empty.pid"
 assert_eq "empty-owner record has 5 tab-fields" "$(awk -F'\t' '{print NF}' "$E_PID_FILE")" "5"
@@ -628,7 +628,7 @@ await_file "$FAKE_BIN/walk-ancestor.pid"
 W_ANCESTOR=$(cat "$FAKE_BIN/walk-ancestor.pid")
 await_file "$XDG_CACHE_HOME/claude-grip/owner-walk.pid"
 
-assert_contains "walk serve printed a URL" "$(cat "$W_URL_FILE")" "https://grip-"
+assert_contains "walk serve printed a URL" "$(cat "$W_URL_FILE")" "https://p"
 W_PID_FILE="$XDG_CACHE_HOME/claude-grip/owner-walk.pid"
 assert_eq "walk record has 7 tab-fields" "$(awk -F'\t' '{print NF}' "$W_PID_FILE")" "7"
 assert_eq "walk owner is the argv0-faked ancestor" "$(awk -F'\t' '{print $6}' "$W_PID_FILE")" "$W_ANCESTOR"
@@ -1046,7 +1046,7 @@ printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
 
 URL_RS=$(GRIP_OWNER_PID="$RS_OWNER" GRIP_OWNER_START="$(sweep_owner_start "$RS_OWNER")" \
   CLAUDE_CODE_SESSION_ID=reuse-stamp "$SERVE" "$RS_DIR/doc.md")
-assert_contains "stale-owner line still reuses the grip" "$URL_RS" "https://grip-6906.gate.example.test/doc.md"
+assert_contains "stale-owner line still reuses the grip" "$URL_RS" "https://p6906.gate.example.test/doc.md"
 assert_eq "reused line re-stamped with the live owner PID" "$(awk -F'\t' '{print $6}' "$RS_PID_FILE")" "$RS_OWNER"
 assert_eq "reused line re-stamped with the live owner starttime" \
   "$(awk -F'\t' '{print $7}' "$RS_PID_FILE")" "$(sweep_owner_start "$RS_OWNER")"
@@ -1096,7 +1096,7 @@ printf '%s %s %s %s %s\n' \
 
 RL_URL=$(GRIP_OWNER_PID="$RL_OWNER" GRIP_OWNER_START="$(sweep_owner_start "$RL_OWNER")" \
   CLAUDE_CODE_SESSION_ID=reuse-legacy "$SERVE" "$RL_DIR/old.md")
-assert_contains "legacy line still reuses the grip" "$RL_URL" "https://grip-6907.gate.example.test/old.md"
+assert_contains "legacy line still reuses the grip" "$RL_URL" "https://p6907.gate.example.test/old.md"
 assert_eq "adopted legacy line upgraded to 7 tab-fields" "$(awk -F'\t' '{print NF}' "$RL_PID_FILE")" "7"
 assert_eq "adopted legacy line keeps its spaced ROOT" "$(awk -F'\t' '{print $5}' "$RL_PID_FILE")" "$RL_DIR"
 assert_eq "adopted legacy line carries the live owner PID" "$(awk -F'\t' '{print $6}' "$RL_PID_FILE")" "$RL_OWNER"
