@@ -33,6 +33,9 @@ cleanup() {
   pkill -f "$FAKE_BIN/grip" 2>/dev/null || true
   # Reap the spaced-comm sleep copy used by the /proc helper tests.
   pkill -f "$FAKE_BIN/tmux: server" 2>/dev/null || true
+  # The stubborn-grip fixture traps TERM, so KILL_LIST's plain kill cannot
+  # reap it; SIGKILL by path instead.
+  pkill -9 -f "$FAKE_BIN/stubborn-grip" 2>/dev/null || true
   for p in $KILL_LIST; do
     kill "$p" 2>/dev/null || true
   done
@@ -97,7 +100,10 @@ wait "$DEAD"
 printf 'DEAD_ST=%s\n' "$(pid_starttime "$DEAD")"
 
 # A zombie: the forked child exits immediately and the parent neither reaps
-# nor exits for a while, so the zombie is stable while we read it.
+# nor exits for a while, so the zombie is stable while we read it. Poll for
+# the pid file instead of trusting a fixed sleep, and report the fixture's
+# PID and state so the harness can verify a real zombie before judging the
+# starttime read.
 python3 -c 'import os, sys, time
 pid = os.fork()
 if pid == 0:
@@ -105,8 +111,19 @@ if pid == 0:
 open(sys.argv[1], "w").write(str(pid) + "\n")
 time.sleep(5)' "$BIN_DIR/zombie.pid" &
 PYWRAP=$!
-sleep 0.5
-ZPID=$(cat "$BIN_DIR/zombie.pid")
+ZPID=""
+i=0
+while [ "$i" -lt 50 ]; do
+  if [ -s "$BIN_DIR/zombie.pid" ]; then
+    ZPID=$(cat "$BIN_DIR/zombie.pid")
+    break
+  fi
+  sleep 0.1
+  i=$((i + 1))
+done
+ZSTATE=$(awk '{sub(/^.*\) /, ""); print $1}' "/proc/$ZPID/stat" 2>/dev/null)
+printf 'ZPID=%s\n' "$ZPID"
+printf 'ZSTATE=%s\n' "$ZSTATE"
 printf 'ZOMBIE_ST=%s\n' "$(pid_starttime "$ZPID")"
 kill "$PYWRAP" 2>/dev/null
 wait "$PYWRAP" 2>/dev/null
@@ -135,6 +152,13 @@ else
 fi
 assert_eq "spaced-comm starttime equals paren-stripped field 22" "$SPACED_ST" "$(scen_val EXPECT_ST)"
 assert_eq "pid_ppid returns the real ppid despite spaced comm" "$(scen_val SPACED_PPID)" "$(scen_val EXPECT_PPID)"
+ZOMBIE_PID=$(scen_val ZPID)
+if [ -n "$ZOMBIE_PID" ]; then
+  PASS=$((PASS+1)); echo "  PASS: zombie fixture produced a PID"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: zombie fixture produced no PID"
+fi
+assert_eq "zombie fixture process is in state Z" "$(scen_val ZSTATE)" "Z"
 assert_eq "zombie PID yields empty starttime" "$(scen_val ZOMBIE_ST)" ""
 assert_eq "dead PID yields empty starttime" "$(scen_val DEAD_ST)" ""
 
@@ -656,6 +680,458 @@ kill "$N_GRIP" "$N_ANCESTOR" 2>/dev/null
 wait "$N_ANCESTOR" 2>/dev/null
 rm -f "$N_PID_FILE" "$XDG_CACHE_HOME/claude-grip/owner-walk-plain.log" "$MD_N" \
   "$FAKE_BIN/walk-plain.pid" "$N_URL_FILE"
+
+# --- Orphan sweep: a serve run reaps other sessions' dead-owner grips ---
+# Every test here proves a GLOBAL behavior: the fixture lives in a SECOND
+# session's pid file (a real serve with an explicit GRIP_OWNER_PID override —
+# the harness exports GRIP_OWNER_PID="" — or a hand-written record), and the
+# sweep is triggered by a serve in a distinct runner session, which must judge
+# the other session's file per the owner-liveness truth table without ever
+# signaling an owner or a recycled grip PID.
+
+# Ground-truth starttime via the independent paren regex (keeps the leading
+# PID, so starttime is token 21) — the convention the owner tests use.
+sweep_owner_start() {
+  awk '{sub(/\([^)]*\) /, ""); print $21}' "/proc/$1/stat"
+}
+
+# --- Test: sweep reaps a grip whose owning session died (red-first) ---
+sleep 300 & SW_OWNER1=$!
+KILL_LIST="$KILL_LIST $SW_OWNER1"
+MD_S1=$(mktemp --suffix=.md); echo "# s1" > "$MD_S1"
+MD_A1=$(mktemp --suffix=.md); echo "# a1" > "$MD_A1"
+
+GRIP_OWNER_PID="$SW_OWNER1" GRIP_OWNER_START="$(sweep_owner_start "$SW_OWNER1")" \
+  CLAUDE_CODE_SESSION_ID=sweep-b1 "$SERVE" "$MD_S1" >/dev/null
+SW_B1_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-b1.pid"
+SW_B1_LOG="$XDG_CACHE_HOME/claude-grip/sweep-b1.log"
+SW_B1_GRIP=$(awk '{print $1}' "$SW_B1_PID_FILE")
+KILL_LIST="$KILL_LIST $SW_B1_GRIP"
+
+kill "$SW_OWNER1"
+sleep 0.2
+CLAUDE_CODE_SESSION_ID=sweep-a1 "$SERVE" "$MD_A1" >/dev/null
+SW_A1_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-a1.pid"
+SW_A1_GRIP=$(awk '{print $1}' "$SW_A1_PID_FILE")
+sleep 0.2
+
+if kill -0 "$SW_B1_GRIP" 2>/dev/null; then
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep left the dead-owner orphan alive ($SW_B1_GRIP)"
+else
+  PASS=$((PASS+1)); echo "  PASS: sweep killed the dead-owner orphan"
+fi
+if [ -f "$SW_B1_PID_FILE" ] || [ -f "$SW_B1_LOG" ]; then
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep did not remove the emptied pid file and log"
+else
+  PASS=$((PASS+1)); echo "  PASS: sweep removed the emptied pid file and log"
+fi
+
+kill "$SW_A1_GRIP" "$SW_B1_GRIP" 2>/dev/null
+rm -f "$SW_A1_PID_FILE" "$XDG_CACHE_HOME/claude-grip/sweep-a1.log" \
+  "$SW_B1_PID_FILE" "$SW_B1_LOG" "$MD_S1" "$MD_A1"
+
+# --- Test: sweep keeps a grip whose owner is alive (regression guard) ---
+sleep 300 & SW_OWNER2=$!
+KILL_LIST="$KILL_LIST $SW_OWNER2"
+MD_S2=$(mktemp --suffix=.md); echo "# s2" > "$MD_S2"
+MD_A2=$(mktemp --suffix=.md); echo "# a2" > "$MD_A2"
+
+GRIP_OWNER_PID="$SW_OWNER2" GRIP_OWNER_START="$(sweep_owner_start "$SW_OWNER2")" \
+  CLAUDE_CODE_SESSION_ID=sweep-b2 "$SERVE" "$MD_S2" >/dev/null
+SW_B2_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-b2.pid"
+SW_B2_LOG="$XDG_CACHE_HOME/claude-grip/sweep-b2.log"
+SW_B2_LINE=$(cat "$SW_B2_PID_FILE")
+SW_B2_GRIP=$(awk '{print $1}' "$SW_B2_PID_FILE")
+KILL_LIST="$KILL_LIST $SW_B2_GRIP"
+
+CLAUDE_CODE_SESSION_ID=sweep-a2 "$SERVE" "$MD_A2" >/dev/null
+SW_A2_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-a2.pid"
+SW_A2_GRIP=$(awk '{print $1}' "$SW_A2_PID_FILE")
+sleep 0.2
+
+if kill -0 "$SW_B2_GRIP" 2>/dev/null; then
+  PASS=$((PASS+1)); echo "  PASS: sweep left the live-owner grip alive"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep killed a grip whose owner is alive ($SW_B2_GRIP)"
+fi
+assert_eq "sweep left the live-owner pid file byte-identical" "$(cat "$SW_B2_PID_FILE")" "$SW_B2_LINE"
+assert_eq "surviving line keeps 7 tab-fields" "$(awk -F'\t' '{print NF}' "$SW_B2_PID_FILE")" "7"
+assert_eq "surviving line keeps owner PID in field 6" "$(awk -F'\t' '{print $6}' "$SW_B2_PID_FILE")" "$SW_OWNER2"
+assert_eq "surviving line keeps owner starttime in field 7" \
+  "$(awk -F'\t' '{print $7}' "$SW_B2_PID_FILE")" "$(sweep_owner_start "$SW_OWNER2")"
+if [ -f "$SW_B2_LOG" ]; then
+  PASS=$((PASS+1)); echo "  PASS: sweep left the live-owner log in place"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep removed a live session's log"
+fi
+
+kill "$SW_A2_GRIP" "$SW_B2_GRIP" "$SW_OWNER2" 2>/dev/null
+rm -f "$SW_A2_PID_FILE" "$XDG_CACHE_HOME/claude-grip/sweep-a2.log" \
+  "$SW_B2_PID_FILE" "$SW_B2_LOG" "$MD_S2" "$MD_A2"
+
+# --- Test: sweep reaps on a recycled owner PID and never signals the squatter (red-first) ---
+sleep 60 & SW_SQ3=$!
+KILL_LIST="$KILL_LIST $SW_SQ3"
+MD_S3=$(mktemp --suffix=.md); echo "# s3" > "$MD_S3"
+MD_A3=$(mktemp --suffix=.md); echo "# a3" > "$MD_A3"
+
+# The recorded owner starttime is the squatter's +1: same PID slot, different
+# process — the truth table's "owner dead/recycled" branch.
+GRIP_OWNER_PID="$SW_SQ3" GRIP_OWNER_START="$(( $(sweep_owner_start "$SW_SQ3") + 1 ))" \
+  CLAUDE_CODE_SESSION_ID=sweep-b3 "$SERVE" "$MD_S3" >/dev/null
+SW_B3_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-b3.pid"
+SW_B3_LOG="$XDG_CACHE_HOME/claude-grip/sweep-b3.log"
+SW_B3_GRIP=$(awk '{print $1}' "$SW_B3_PID_FILE")
+KILL_LIST="$KILL_LIST $SW_B3_GRIP"
+
+CLAUDE_CODE_SESSION_ID=sweep-a3 "$SERVE" "$MD_A3" >/dev/null
+SW_A3_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-a3.pid"
+SW_A3_GRIP=$(awk '{print $1}' "$SW_A3_PID_FILE")
+sleep 0.2
+
+if kill -0 "$SW_B3_GRIP" 2>/dev/null; then
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep did not reap the recycled-owner grip ($SW_B3_GRIP)"
+else
+  PASS=$((PASS+1)); echo "  PASS: sweep reaped the recycled-owner grip"
+fi
+if kill -0 "$SW_SQ3" 2>/dev/null; then
+  PASS=$((PASS+1)); echo "  PASS: recycled-owner squatter survived (owner never signaled)"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: squatter in the owner PID slot was killed ($SW_SQ3)"
+fi
+if [ -f "$SW_B3_PID_FILE" ] || [ -f "$SW_B3_LOG" ]; then
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep did not remove the recycled-owner pid file and log"
+else
+  PASS=$((PASS+1)); echo "  PASS: sweep removed the recycled-owner pid file and log"
+fi
+
+kill "$SW_A3_GRIP" "$SW_SQ3" "$SW_B3_GRIP" 2>/dev/null
+rm -f "$SW_A3_PID_FILE" "$XDG_CACHE_HOME/claude-grip/sweep-a3.log" \
+  "$SW_B3_PID_FILE" "$SW_B3_LOG" "$MD_S3" "$MD_A3"
+
+# --- Test: sweep prunes a recycled grip PID in another session, squatter survives (red-first) ---
+sleep 60 & SW_SQ4=$!
+KILL_LIST="$KILL_LIST $SW_SQ4"
+MD_A4=$(mktemp --suffix=.md); echo "# a4" > "$MD_A4"
+SW_C4_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-c4.pid"
+SW_C4_LOG="$XDG_CACHE_HOME/claude-grip/sweep-c4.log"
+# Hand-written stale record: the grip slot holds a live, unrelated sleeper
+# with a wrong starttime, and the owner pair is numeric but long-dead. The
+# grip check fires before any owner logic, so the squatter must never be
+# signaled even though the dangerous kill branch is reached.
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  "$SW_SQ4" "1" "<lan-ip>" "6904" "/tmp/sweep-c4" "999999" "999999" > "$SW_C4_PID_FILE"
+echo "orphan log" > "$SW_C4_LOG"
+
+CLAUDE_CODE_SESSION_ID=sweep-a4 "$SERVE" "$MD_A4" >/dev/null
+SW_A4_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-a4.pid"
+SW_A4_GRIP=$(awk '{print $1}' "$SW_A4_PID_FILE")
+sleep 0.2
+
+if kill -0 "$SW_SQ4" 2>/dev/null; then
+  PASS=$((PASS+1)); echo "  PASS: recycled grip-PID squatter survived"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep signaled the recycled grip PID's squatter ($SW_SQ4)"
+fi
+if [ -f "$SW_C4_PID_FILE" ] || [ -f "$SW_C4_LOG" ]; then
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep did not prune the all-dead pid file and log"
+else
+  PASS=$((PASS+1)); echo "  PASS: sweep pruned the all-dead pid file and log"
+fi
+
+kill "$SW_A4_GRIP" "$SW_SQ4" 2>/dev/null
+rm -f "$SW_A4_PID_FILE" "$XDG_CACHE_HOME/claude-grip/sweep-a4.log" \
+  "$SW_C4_PID_FILE" "$SW_C4_LOG" "$MD_A4"
+
+# --- Test: sweep leaves a legacy spaced-ROOT line alone (regression guard) ---
+SW_D5_DIR=$(mktemp -d)
+echo "# d5" > "$SW_D5_DIR/doc.md"
+SW_D5_LOG="$XDG_CACHE_HOME/claude-grip/sweep-d5.log"
+"$FAKE_BIN/grip" -p 6905 "$SW_D5_DIR/doc.md" > "$SW_D5_LOG" 2>&1 &
+SW_D5_GRIP=$!
+KILL_LIST="$KILL_LIST $SW_D5_GRIP"
+sleep 0.2
+SW_D5_ST=$(sweep_owner_start "$SW_D5_GRIP")
+SW_D5_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-d5.pid"
+# Legacy 5-field space-separated record whose ROOT contains a space; the
+# owner is unknown by definition, so the sweep must keep it untouched.
+printf '%s %s %s %s %s\n' \
+  "$SW_D5_GRIP" "$SW_D5_ST" "<lan-ip>" "6905" "$SW_D5_DIR/root with space" > "$SW_D5_PID_FILE"
+SW_D5_BEFORE=$(cat "$SW_D5_PID_FILE")
+
+MD_A5=$(mktemp --suffix=.md); echo "# a5" > "$MD_A5"
+CLAUDE_CODE_SESSION_ID=sweep-a5 "$SERVE" "$MD_A5" >/dev/null
+SW_A5_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-a5.pid"
+SW_A5_GRIP=$(awk '{print $1}' "$SW_A5_PID_FILE")
+sleep 0.2
+
+if kill -0 "$SW_D5_GRIP" 2>/dev/null; then
+  PASS=$((PASS+1)); echo "  PASS: legacy-record grip survived the sweep"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep killed a legacy-record grip ($SW_D5_GRIP)"
+fi
+assert_eq "sweep left the legacy spaced-ROOT record untouched" \
+  "$(cat "$SW_D5_PID_FILE")" "$SW_D5_BEFORE"
+
+kill "$SW_A5_GRIP" "$SW_D5_GRIP" 2>/dev/null
+rm -rf "$SW_D5_DIR"
+rm -f "$SW_A5_PID_FILE" "$XDG_CACHE_HOME/claude-grip/sweep-a5.log" \
+  "$SW_D5_PID_FILE" "$SW_D5_LOG" "$MD_A5"
+
+# --- Test: sweep kills only the dead-owner line and leaves the partial file untouched (red-first) ---
+sleep 300 & SW_OWNER6A=$!
+sleep 300 & SW_OWNER6B=$!
+KILL_LIST="$KILL_LIST $SW_OWNER6A $SW_OWNER6B"
+SW_E6_DIR_A=$(mktemp -d); SW_E6_DIR_B=$(mktemp -d)
+echo "# e6a" > "$SW_E6_DIR_A/a.md"; echo "# e6b" > "$SW_E6_DIR_B/b.md"
+GRIP_OWNER_PID="$SW_OWNER6A" GRIP_OWNER_START="$(sweep_owner_start "$SW_OWNER6A")" \
+  CLAUDE_CODE_SESSION_ID=sweep-e6 "$SERVE" "$SW_E6_DIR_A/a.md" >/dev/null
+GRIP_OWNER_PID="$SW_OWNER6B" GRIP_OWNER_START="$(sweep_owner_start "$SW_OWNER6B")" \
+  CLAUDE_CODE_SESSION_ID=sweep-e6 "$SERVE" "$SW_E6_DIR_B/b.md" >/dev/null
+SW_E6_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-e6.pid"
+SW_E6_LOG="$XDG_CACHE_HOME/claude-grip/sweep-e6.log"
+SW_E6_GRIP1=$(awk 'NR==1{print $1}' "$SW_E6_PID_FILE")
+SW_E6_GRIP2=$(awk 'NR==2{print $1}' "$SW_E6_PID_FILE")
+KILL_LIST="$KILL_LIST $SW_E6_GRIP1 $SW_E6_GRIP2"
+SW_E6_BEFORE=$(cat "$SW_E6_PID_FILE")
+
+kill "$SW_OWNER6A"
+sleep 0.2
+MD_A6=$(mktemp --suffix=.md); echo "# a6" > "$MD_A6"
+CLAUDE_CODE_SESSION_ID=sweep-a6 "$SERVE" "$MD_A6" >/dev/null
+SW_A6_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-a6.pid"
+SW_A6_GRIP=$(awk '{print $1}' "$SW_A6_PID_FILE")
+sleep 0.2
+
+if kill -0 "$SW_E6_GRIP1" 2>/dev/null; then
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep did not kill the partial file's dead-owner grip ($SW_E6_GRIP1)"
+else
+  PASS=$((PASS+1)); echo "  PASS: sweep killed the partial file's dead-owner grip"
+fi
+if kill -0 "$SW_E6_GRIP2" 2>/dev/null; then
+  PASS=$((PASS+1)); echo "  PASS: sweep left the partial file's live-owner grip alive"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep killed the partial file's live grip ($SW_E6_GRIP2)"
+fi
+assert_eq "sweep left the partial file with both lines, dead line unpruned" \
+  "$(cat "$SW_E6_PID_FILE")" "$SW_E6_BEFORE"
+if [ -f "$SW_E6_LOG" ]; then
+  PASS=$((PASS+1)); echo "  PASS: sweep left the partial session's log in place"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep removed a surviving session's log"
+fi
+
+kill "$SW_A6_GRIP" "$SW_E6_GRIP2" "$SW_OWNER6B" "$SW_E6_GRIP1" 2>/dev/null
+rm -rf "$SW_E6_DIR_A" "$SW_E6_DIR_B"
+rm -f "$SW_A6_PID_FILE" "$XDG_CACHE_HOME/claude-grip/sweep-a6.log" \
+  "$SW_E6_PID_FILE" "$SW_E6_LOG" "$MD_A6"
+
+# --- Test: sweep never touches an already-empty pid file and its log (regression guard) ---
+SW_F7_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-f7.pid"
+SW_F7_LOG="$XDG_CACHE_HOME/claude-grip/sweep-f7.log"
+: > "$SW_F7_PID_FILE"
+echo "in-flight spawn log" > "$SW_F7_LOG"
+
+MD_A7=$(mktemp --suffix=.md); echo "# a7" > "$MD_A7"
+CLAUDE_CODE_SESSION_ID=sweep-a7 "$SERVE" "$MD_A7" >/dev/null
+SW_A7_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-a7.pid"
+SW_A7_GRIP=$(awk '{print $1}' "$SW_A7_PID_FILE")
+
+if [ -f "$SW_F7_PID_FILE" ] && [ ! -s "$SW_F7_PID_FILE" ]; then
+  PASS=$((PASS+1)); echo "  PASS: sweep left the empty (in-flight) pid file alone"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep removed or wrote the in-flight pid file"
+fi
+assert_eq "sweep left the in-flight log untouched" "$(cat "$SW_F7_LOG")" "in-flight spawn log"
+
+kill "$SW_A7_GRIP" 2>/dev/null
+rm -f "$SW_A7_PID_FILE" "$XDG_CACHE_HOME/claude-grip/sweep-a7.log" \
+  "$SW_F7_PID_FILE" "$SW_F7_LOG" "$MD_A7"
+
+# --- Test: a grip that survives the signal keeps its record (red-first) ---
+# Fixture: a fake grip that LOGS the delivered TERM and keeps running. The
+# signal log proves the sweep attempted the kill (a no-sweep run cannot pass
+# this test); the kept line plus the live grip pin the post-signal
+# confirmation rule: a surviving grip is never pruned by the sweep that
+# signaled it — the next sweep retries.
+cat > "$FAKE_BIN/stubborn-grip" <<'EOF'
+#!/bin/bash
+# Fake grip whose TERM trap records the signal and keeps running, standing in
+# for a grip the sweep cannot terminate.
+set -u
+PORT=6419
+FILE=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -p) PORT="$2"; shift 2 ;;
+    -H|--host) shift 2 ;;
+    -b|--browser) shift ;;
+    --bounding-box|--no-reload) shift ;;
+    *) FILE="$1"; shift ;;
+  esac
+done
+echo "Serving on http://<lan-ip>:$PORT/$(basename "$FILE")"
+trap 'printf TERM >> "$FAKE_GRIP_SIGNAL_LOG"' TERM
+sleep 3600 &
+CHILD=$!
+# wait returns each time the trapped TERM interrupts it; loop until the
+# child really exits so the grip process survives signals indefinitely.
+while kill -0 "$CHILD" 2>/dev/null; do
+  wait "$CHILD"
+done
+EOF
+chmod +x "$FAKE_BIN/stubborn-grip"
+
+sleep 300 & SW_OWNER8=$!
+KILL_LIST="$KILL_LIST $SW_OWNER8"
+MD_S8=$(mktemp --suffix=.md); echo "# s8" > "$MD_S8"
+MD_A8=$(mktemp --suffix=.md); echo "# a8" > "$MD_A8"
+SW_H8_SIGNALS="$FAKE_BIN/sweep-h8-signals"
+: > "$SW_H8_SIGNALS"
+
+GRIP_BIN="$FAKE_BIN/stubborn-grip" FAKE_GRIP_SIGNAL_LOG="$SW_H8_SIGNALS" \
+  GRIP_OWNER_PID="$SW_OWNER8" GRIP_OWNER_START="$(sweep_owner_start "$SW_OWNER8")" \
+  CLAUDE_CODE_SESSION_ID=sweep-h8 "$SERVE" "$MD_S8" >/dev/null
+SW_H8_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-h8.pid"
+SW_H8_LOG="$XDG_CACHE_HOME/claude-grip/sweep-h8.log"
+SW_H8_LINE=$(cat "$SW_H8_PID_FILE")
+SW_H8_GRIP=$(awk '{print $1}' "$SW_H8_PID_FILE")
+
+kill "$SW_OWNER8"
+sleep 0.2
+CLAUDE_CODE_SESSION_ID=sweep-a8 "$SERVE" "$MD_A8" >/dev/null
+SW_A8_PID_FILE="$XDG_CACHE_HOME/claude-grip/sweep-a8.pid"
+SW_A8_GRIP=$(awk '{print $1}' "$SW_A8_PID_FILE")
+sleep 0.2
+
+assert_contains "sweep delivered TERM to the stubborn grip" "$(cat "$SW_H8_SIGNALS")" "TERM"
+if kill -0 "$SW_H8_GRIP" 2>/dev/null; then
+  PASS=$((PASS+1)); echo "  PASS: stubborn grip survived the signal"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: stubborn grip did not survive ($SW_H8_GRIP)"
+fi
+assert_eq "survivor kept its pid-file line" "$(cat "$SW_H8_PID_FILE")" "$SW_H8_LINE"
+if [ -f "$SW_H8_LOG" ]; then
+  PASS=$((PASS+1)); echo "  PASS: survivor's log untouched"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep removed a surviving grip's log"
+fi
+
+pkill -9 -P "$SW_H8_GRIP" 2>/dev/null || true
+kill -9 "$SW_H8_GRIP" 2>/dev/null
+kill "$SW_A8_GRIP" 2>/dev/null
+rm -f "$SW_A8_PID_FILE" "$XDG_CACHE_HOME/claude-grip/sweep-a8.log" \
+  "$SW_H8_PID_FILE" "$SW_H8_LOG" "$MD_S8" "$MD_A8"
+
+# --- Test: reuse re-stamps an orphaned line with the current owner (red-first) ---
+# A CLI that died without SessionEnd leaves its owner pair stale in the pid
+# file; resuming the same session id reuses the live grip, and the kept line
+# must then carry the CURRENT owner — otherwise another session's sweep reads
+# the stale pair, judges the grip orphaned, and kills it mid-review. A line
+# whose recorded owner is complete and alive keeps its own pair; unknown and
+# dead-owner lines are adopted.
+sleep 300 & RS_OWNER=$!
+KILL_LIST="$KILL_LIST $RS_OWNER"
+RS_DIR=$(mktemp -d)
+echo "# reuse" > "$RS_DIR/doc.md"
+"$FAKE_BIN/grip" -p 6906 "$RS_DIR/doc.md" > "$XDG_CACHE_HOME/claude-grip/reuse-stamp.log" 2>&1 &
+RS_GRIP=$!
+KILL_LIST="$KILL_LIST $RS_GRIP"
+sleep 0.2
+RS_PID_FILE="$XDG_CACHE_HOME/claude-grip/reuse-stamp.pid"
+# Hand-written live-grip line carrying a dead owner pair: the stale-record
+# shape a crash-without-SessionEnd leaves behind for a resumed session.
+printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+  "$RS_GRIP" "$(sweep_owner_start "$RS_GRIP")" "<lan-ip>" "6906" "$RS_DIR" "999999" "999999" > "$RS_PID_FILE"
+
+URL_RS=$(GRIP_OWNER_PID="$RS_OWNER" GRIP_OWNER_START="$(sweep_owner_start "$RS_OWNER")" \
+  CLAUDE_CODE_SESSION_ID=reuse-stamp "$SERVE" "$RS_DIR/doc.md")
+assert_contains "stale-owner line still reuses the grip" "$URL_RS" "https://grip-6906.gate.example.test/doc.md"
+assert_eq "reused line re-stamped with the live owner PID" "$(awk -F'\t' '{print $6}' "$RS_PID_FILE")" "$RS_OWNER"
+assert_eq "reused line re-stamped with the live owner starttime" \
+  "$(awk -F'\t' '{print $7}' "$RS_PID_FILE")" "$(sweep_owner_start "$RS_OWNER")"
+
+# End-to-end: after the re-stamp, another session's sweep must judge the grip
+# alive (its owner pair now points at a live process) and leave it serving.
+MD_RS=$(mktemp --suffix=.md); echo "# rs-a" > "$MD_RS"
+CLAUDE_CODE_SESSION_ID=reuse-stamp-a "$SERVE" "$MD_RS" >/dev/null
+RS_A_PID_FILE="$XDG_CACHE_HOME/claude-grip/reuse-stamp-a.pid"
+RS_A_GRIP=$(awk '{print $1}' "$RS_A_PID_FILE")
+sleep 0.2
+if kill -0 "$RS_GRIP" 2>/dev/null; then
+  PASS=$((PASS+1)); echo "  PASS: re-stamped grip survives another session's sweep"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep killed the re-stamped grip ($RS_GRIP)"
+fi
+if [ -f "$RS_PID_FILE" ]; then
+  PASS=$((PASS+1)); echo "  PASS: re-stamped pid file survives the sweep"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: sweep removed the re-stamped session's pid file"
+fi
+
+kill "$RS_A_GRIP" "$RS_GRIP" "$RS_OWNER" 2>/dev/null
+sleep 0.2
+rm -rf "$RS_DIR"
+rm -f "$RS_A_PID_FILE" "$XDG_CACHE_HOME/claude-grip/reuse-stamp-a.log" \
+  "$RS_PID_FILE" "$XDG_CACHE_HOME/claude-grip/reuse-stamp.log" "$MD_RS"
+
+# --- Test: reuse adopts a legacy line when the owner is known ---
+# Legacy 5-field space-separated records carry no owner; with a live owner
+# resolved, the reuse loop adopts them into the tab format with the current
+# owner pair. The spaced ROOT must survive both the legacy parse and the
+# upgrade into tab field 5.
+sleep 300 & RL_OWNER=$!
+KILL_LIST="$KILL_LIST $RL_OWNER"
+RL_BASE=$(mktemp -d)
+RL_DIR="$RL_BASE/root with space"
+mkdir -p "$RL_DIR"
+echo "# legacy" > "$RL_DIR/old.md"
+"$FAKE_BIN/grip" -p 6907 "$RL_DIR/old.md" > "$XDG_CACHE_HOME/claude-grip/reuse-legacy.log" 2>&1 &
+RL_GRIP=$!
+KILL_LIST="$KILL_LIST $RL_GRIP"
+sleep 0.2
+RL_PID_FILE="$XDG_CACHE_HOME/claude-grip/reuse-legacy.pid"
+printf '%s %s %s %s %s\n' \
+  "$RL_GRIP" "$(sweep_owner_start "$RL_GRIP")" "<lan-ip>" "6907" "$RL_DIR" > "$RL_PID_FILE"
+
+RL_URL=$(GRIP_OWNER_PID="$RL_OWNER" GRIP_OWNER_START="$(sweep_owner_start "$RL_OWNER")" \
+  CLAUDE_CODE_SESSION_ID=reuse-legacy "$SERVE" "$RL_DIR/old.md")
+assert_contains "legacy line still reuses the grip" "$RL_URL" "https://grip-6907.gate.example.test/old.md"
+assert_eq "adopted legacy line upgraded to 7 tab-fields" "$(awk -F'\t' '{print NF}' "$RL_PID_FILE")" "7"
+assert_eq "adopted legacy line keeps its spaced ROOT" "$(awk -F'\t' '{print $5}' "$RL_PID_FILE")" "$RL_DIR"
+assert_eq "adopted legacy line carries the live owner PID" "$(awk -F'\t' '{print $6}' "$RL_PID_FILE")" "$RL_OWNER"
+assert_eq "adopted legacy line carries the live owner starttime" \
+  "$(awk -F'\t' '{print $7}' "$RL_PID_FILE")" "$(sweep_owner_start "$RL_OWNER")"
+
+kill "$RL_GRIP" "$RL_OWNER" 2>/dev/null
+sleep 0.2
+rm -rf "$RL_BASE"
+rm -f "$RL_PID_FILE" "$XDG_CACHE_HOME/claude-grip/reuse-legacy.log"
+
+# --- Test: pid-file mutations synchronize on a state-dir lockfile ---
+# A deterministic cross-process interleaving (a sweep reads a session's file
+# as all-dead while that session's serve rewrites it) cannot be staged
+# reliably, so this pins the mechanism instead: every serve creates the
+# lockfile, and it is a flock-able regular file that the serve does not hold
+# after exiting (mutations hold it only inside their critical sections).
+LM_MD=$(mktemp --suffix=.md); echo "# l" > "$LM_MD"
+CLAUDE_CODE_SESSION_ID=lockfile "$SERVE" "$LM_MD" >/dev/null
+LM_LOCK="$XDG_CACHE_HOME/claude-grip/.lock"
+if [ -f "$LM_LOCK" ]; then
+  PASS=$((PASS+1)); echo "  PASS: serve created the state-dir lockfile"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: no lockfile at $LM_LOCK"
+fi
+if flock -n "$LM_LOCK" true 2>/dev/null; then
+  PASS=$((PASS+1)); echo "  PASS: lockfile is flock-able and free after the serve exits"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: lockfile held or not flock-able after serve exit"
+fi
+LM_PID_FILE="$XDG_CACHE_HOME/claude-grip/lockfile.pid"
+LM_GRIP=$(awk '{print $1}' "$LM_PID_FILE")
+kill "$LM_GRIP" 2>/dev/null
+sleep 0.2
+rm -f "$LM_PID_FILE" "$XDG_CACHE_HOME/claude-grip/lockfile.log" "$LM_MD"
 
 # --- Test: escape-currency-dollars.py escapes currency, preserves code and math ---
 # go-grip's MathJax extension pairs any two $ in one block as inline math, so
