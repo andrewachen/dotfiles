@@ -87,6 +87,32 @@ or comments - superpowers task/plan/ledger documents are never persisted, so "th
 task N" is meaningless to any future reader. Explain the code's own rationale instead.
 
 
+## Comments, PRs, and commit messages are for humans
+
+Code comments, commit messages, PR titles, and PR descriptions are written for
+HUMAN readers. Models can read the code to figure out what changed; humans read
+these to understand it, so they must be easy for a human to read:
+
+- Commit messages and PR text lead with what the change does and why it was
+  needed, in plain prose. Code comments describe the code as it stands and why,
+  never the change that produced it.
+- Keep it short. A PR title states the change; the description covers the why
+  and anything a reviewer needs to know.
+- No machine-flavored output: no restating the diff, no exhaustive bullets of
+  every touched file, no wall of jargon or nested subsections.
+- Before opening a PR, re-read the title and description as a human seeing the
+  change cold; rewrite anything that narrates the diff instead of explaining it.
+
+When reviewing changes (self-review or any reviewer seat that loads this
+file), flag newly-added comments and commit/PR text that break this rule as
+Important (Should Fix) findings; this overrides the code-reviewer template's
+Minor class for documentation polish. Keep each finding concrete: name the
+specific comment or paragraph, never a blanket style grade. When filling the
+superpowers code-reviewer template, add this as an item under "What to Check"
+and include the commit messages and any draft PR title and description, so
+the reviewer can actually read the text it is asked to judge.
+
+
 ## Version Control
 
 - If the project isn't in a git repo, STOP and ask permission to initialize one.
