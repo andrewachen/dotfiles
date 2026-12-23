@@ -19,6 +19,9 @@ export CLAUDE_CODE_SESSION_ID="test-session-deterministic"
 # that exercise the walk unset it explicitly.
 export GRIP_OWNER_PID=""
 export GRIP_BIN="$FAKE_BIN/grip"  # serve.sh will honor this for testability
+# fake-grip appends the launch arg it was handed here, so tests can assert
+# what the caller would have given the real go-grip.
+export FAKE_GRIP_ARG_LOG="$FAKE_BIN/grip-args.log"
 # serve.sh prints https://p<port>.$GRIP_GATE_DOMAIN/... when this is set.
 # The suite uses a reserved example domain; the real one lives in private config.
 export GRIP_GATE_DOMAIN="gate.example.test"
@@ -295,8 +298,13 @@ DIR_X=$(mktemp -d); DIR_Y=$(mktemp -d)
 MD_X="$DIR_X/x.md"; echo "# x" > "$MD_X"
 MD_Y="$DIR_Y/y.md"; echo "# y" > "$MD_Y"
 
+# Same invariant as the superpowers block, plain-directory branch: whatever
+# ROOT the file computes, the grip must be handed that directory itself.
+rm -f "$FAKE_GRIP_ARG_LOG"
 "$SERVE" "$MD_X" >/dev/null
 FIRST_PID=$(awk 'NR==1{print $1}' "$PID_FILE")
+assert_eq "plain file: grip launched on its recorded root" \
+  "$(cat "$FAKE_GRIP_ARG_LOG" 2>/dev/null)" "$(awk -F'\t' 'NR==1{print $5}' "$PID_FILE")"
 
 "$SERVE" "$MD_Y" >/dev/null
 SECOND_PID=$(awk 'NR==2{print $1}' "$PID_FILE")
@@ -336,10 +344,19 @@ mkdir -p "$SP_ROOT/specs" "$SP_ROOT/plans"
 SPEC="$SP_ROOT/specs/2026-05-30-thing-design.md"; echo "# spec" > "$SPEC"
 PLAN="$SP_ROOT/plans/2026-05-30-thing.md"; echo "# plan" > "$PLAN"
 
+# go-grip roots its file server at a directory arg itself, so the arg it was
+# launched with must equal the root recorded in the pid file. If they differ,
+# the printed /specs/ and /plans/ URLs 404, and reuse keeps handing them out.
+rm -f "$FAKE_GRIP_ARG_LOG"
+
 URL_SPEC=$("$SERVE" "$SPEC")
 SPEC_PID=$(awk 'NR==1{print $1}' "$PID_FILE")
 URL_PLAN=$("$SERVE" "$PLAN")
 PLAN_PID=$(awk 'NR==1{print $1}' "$PID_FILE")
+
+LAUNCHED_ARG=$(cat "$FAKE_GRIP_ARG_LOG" 2>/dev/null)
+RECORDED_ROOT=$(awk 'NR==1{print $5}' "$PID_FILE")
+assert_eq "grip launch arg equals the recorded served root" "$LAUNCHED_ARG" "$RECORDED_ROOT"
 
 assert_contains "spec URL is under /specs/"  "$URL_SPEC" "/specs/2026-05-30-thing-design.md"
 assert_contains "plan URL is under /plans/"  "$URL_PLAN" "/plans/2026-05-30-thing.md"
@@ -362,6 +379,41 @@ fi
 kill "$SPEC_PID" 2>/dev/null
 rm -rf "$SP_ROOT"
 rm -f "$PID_FILE"
+
+# --- Test: reuse verifies the live grip's REAL root against the record ---
+# A pid record can lie about what its daemon serves: it may claim an ancestor
+# while the process was handed a subdirectory and serves flat paths. A
+# record's root alone cannot be trusted — the live process's launch arg must
+# confirm it, otherwise reuse keeps handing out 404 URLs from a mis-rooted
+# daemon. A mismatched grip is left running (it may be actively viewed) and a
+# fresh, correctly rooted grip is launched instead.
+BUG_BASE=$(mktemp -d)/docs/superpowers
+mkdir -p "$BUG_BASE/specs"
+BUG_SPEC="$BUG_BASE/specs/old-bug-design.md"; echo "# bug" > "$BUG_SPEC"
+"$FAKE_BIN/grip" -p 6908 "$BUG_BASE/specs" > "$XDG_CACHE_HOME/claude-grip/old-bug.log" 2>&1 &
+BUG_GRIP=$!
+KILL_LIST="$KILL_LIST $BUG_GRIP"
+sleep 0.2
+BUG_PID_FILE="$XDG_CACHE_HOME/claude-grip/old-bug.pid"
+# Old-shape record: live daemon rooted at specs/, record claims the ancestor.
+printf '%s\t%s\t%s\t%s\t%s\n' \
+  "$BUG_GRIP" "$(awk '{sub(/\([^)]*\) /, ""); print $21}' "/proc/$BUG_GRIP/stat")" "<lan-ip>" "6908" "$BUG_BASE" > "$BUG_PID_FILE"
+
+URL_BUG=$(CLAUDE_CODE_SESSION_ID=old-bug "$SERVE" "$BUG_SPEC")
+BUG_PID_FILE="$XDG_CACHE_HOME/claude-grip/old-bug.pid"
+# The mis-rooted line stays (its grip is alive); the fresh grip is line 2.
+NEW_GRIP=$(awk -F'\t' 'NR==2{print $1}' "$BUG_PID_FILE")
+if [ -n "$NEW_GRIP" ] && [ "$NEW_GRIP" != "$BUG_GRIP" ]; then
+  PASS=$((PASS+1)); echo "  PASS: mis-rooted record was not reused; fresh grip launched"
+else
+  FAIL=$((FAIL+1)); echo "  FAIL: mis-rooted record was reused (pid $NEW_GRIP)"
+fi
+assert_contains "fresh grip serves the nested spec URL" "$URL_BUG" "/specs/old-bug-design.md"
+assert_eq "both grips tracked after the mismatch" "$(grep -c . "$BUG_PID_FILE")" "2"
+
+kill "$NEW_GRIP" "$BUG_GRIP" 2>/dev/null
+rm -rf "$BUG_BASE"
+rm -f "$BUG_PID_FILE" "$XDG_CACHE_HOME/claude-grip/old-bug.log"
 
 # --- Test: reuse requires an EXACT root match, not merely an ancestor ---
 # The skill scans the directory go-grip will root at before serving; if a

@@ -52,24 +52,26 @@ GRIP="${GRIP_BIN:-$HOME/bin/grip}"
 FDIR=$(cd "$(dirname "$FILE")" && pwd -P)
 FABS="$FDIR/$(basename "$FILE")"
 
-# go-grip roots its file server at path.Dir(arg) and serves that whole subtree.
+# go-grip roots its file server at a directory arg itself, or at a file arg's
+# parent directory, and serves that whole subtree.
 # The superpowers workflow writes specs to docs/superpowers/specs/ and plans to
 # docs/superpowers/plans/ — different directories under a shared ancestor. To let
 # Andrew view a spec and its plan at the same time, root ONE grip at that common
 # ancestor (docs/superpowers) so both are served at /specs/.. and /plans/.. by a
 # single daemon. Any other markdown roots at its own directory.
 #
-# ROOT is the directory the grip's file server is rooted at. ARG is what we hand
-# go-grip; path.Dir(ARG) must equal ROOT (passing the specs/plans dir roots one
-# level up at the ancestor; passing the file itself roots at the file's dir).
+# ROOT is the directory the grip's file server is rooted at, and ARG is what we
+# hand go-grip. go-grip roots at a directory arg itself and at a file arg's
+# parent, so passing the root directory itself is correct in both branches and
+# keeps the launch arg, the pid record, and the printed URL naming one tree —
+# reuse matches on the recorded ROOT, so those three must agree.
 if { [ "$(basename "$FDIR")" = "specs" ] || [ "$(basename "$FDIR")" = "plans" ]; } \
    && [ "$(basename "$(dirname "$FDIR")")" = "superpowers" ]; then
   ROOT=$(dirname "$FDIR")
-  ARG="$FDIR"
 else
   ROOT="$FDIR"
-  ARG="$FABS"
 fi
+ARG="$ROOT"
 
 # /proc/$pid/stat field 22 is "starttime" in clock ticks since boot.
 # Pairing PID with starttime defends against PID recycling: a recycled
@@ -96,6 +98,20 @@ pid_ppid() {
 # starttime indistinguishable from an unreadable entry.
 pid_state() {
   awk '{sub(/^.*\) /, ""); print $1}' "/proc/$1/stat" 2>/dev/null
+}
+
+# The directory a grip process actually serves, read from its own cmdline:
+# go-grip roots at a directory arg itself and at a file arg's parent. Empty
+# when the cmdline is unreadable or the arg no longer exists on disk, so
+# callers must treat the result as unverifiable, never as a match.
+grip_live_root() {
+  local arg
+  arg=$(tr '\0' '\n' < "/proc/$1/cmdline" 2>/dev/null | tail -n 1)
+  if [ -d "$arg" ]; then
+    printf '%s' "$arg"
+  elif [ -f "$arg" ]; then
+    dirname -- "$arg"
+  fi
 }
 
 # Whether a recorded owner pair (PID, starttime) is provably alive: the PID's
@@ -337,7 +353,14 @@ if [ -f "$PID_FILE" ]; then
     KEEP="${KEEP}${LINE}
 "
     USED_PORTS="${USED_PORTS}${P_PORT} "
-    if [ -z "$REUSE_HOST" ] && [ "$P_ROOT" = "$ROOT" ]; then
+    # Reuse only when the record's root matches AND the live process's own
+    # launch arg confirms it: a record can claim a root its daemon never
+    # served (the record is written by whoever launched the grip), and reuse
+    # would keep handing out the resulting 404 URLs. An unverifiable or
+    # mismatched grip is left running (it may be actively viewed) and a fresh
+    # grip is launched.
+    if [ -z "$REUSE_HOST" ] && [ "$P_ROOT" = "$ROOT" ] \
+       && [ "$(grip_live_root "$P_PID")" = "$ROOT" ]; then
       REUSE_HOST="$P_HOST"; REUSE_PORT="$P_PORT"; REUSE_ROOT="$P_ROOT"
     fi
   done < "$PID_FILE"

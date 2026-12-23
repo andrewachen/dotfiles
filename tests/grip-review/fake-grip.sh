@@ -22,6 +22,17 @@ if [ -n "${FAKE_GRIP_FAIL_PORT:-}" ] && [ "$PORT" = "$FAKE_GRIP_FAIL_PORT" ]; th
   exit 1
 fi
 
-# Successful path: print a grip-shaped URL and stay alive until killed.
+# Record the launch arg when asked, so tests can assert what the caller would
+# have handed go-grip (the real daemon roots at a dir arg itself, or at a file
+# arg's parent directory).
+[ -n "${FAKE_GRIP_ARG_LOG:-}" ] && printf '%s\n' "$FILE" >> "$FAKE_GRIP_ARG_LOG"
+
+# Successful path: print a grip-shaped URL and stay alive until killed. The
+# process must keep its original argv (no exec of the sleeper): the reuse tests
+# read the launch arg back from /proc/<pid>/cmdline, which exec would erase.
 echo "Serving on http://<lan-ip>:$PORT/$(basename "$FILE")"
-exec sleep 3600
+CHILD=""
+trap 'kill "$CHILD" 2>/dev/null; exit 0' TERM
+sleep 3600 &
+CHILD=$!
+wait "$CHILD"
